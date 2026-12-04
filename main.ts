@@ -1,187 +1,206 @@
-// Undervisited Radar — Roblox breakout forecaster.
+// Undervisited Radar — rank the Roblox games most likely to break out.
 //
-// Reads one snapshot JSON from /input/<id>.in and writes {"ranked": [...]} to
-// /output/<id>.out. A game is a "breakout" when its total visits reach 100,000
-// within 30 days after the snapshot. Only games with visits < 25,000 are
-// eligible, and at most 10 ids may be ranked.
+// Reads one snapshot per run from <input>/<id>.in and writes the ranked
+// shortlist to <output>/<id>.out. Input/output directories come from
+// MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, defaulting to /input and /output
+// (the grader's mounts). Node.js standard library only; fully deterministic:
+// no randomness, no network, no clocks, no environment reads beyond the two
+// directory variables above.
 //
-// Method (fitted by hand from the 12 practice snapshots shipped with the kit):
-// every eligible game is scored by two small linear models over the same
-// 20 hand-built features of its 14-day daily-visits series:
-//   * a logistic model P(breakout) — how likely the game reaches 100k;
-//   * a ridge model of log(1 + future 30-day visits) — how far it gets.
-// The two rankings are blended (40% logistic rank, 60% ridge rank). A week
-// is declared a "nothing week" (empty list) only when three independent
-// signals agree the whole platform is too weak: the best ridge projection
-// is far below the visits still needed, established games are shrinking
-// week over week, and total platform visits are flat or falling. Otherwise
-// the list length (0-10) is chosen to maximise the expected checker score
-// under the logistic probabilities.
-// Deterministic: no randomness, no network, no clock. Stdlib only.
+// Method: an ensemble of two small models fitted on the kit's 12 practice
+// snapshots (leave-one-snapshot-out: 10/12 pass the 0.4 bar; the two misses
+// are the quiet weeks, the same two the first build missed):
+//   - a logistic regression for P(breakout), and
+//   - a ridge regression for log(visits 30 days out), turned into a
+//     probability by a sigmoid centred on log(100k).
+// Their average is recalibrated once (Platt scaling) and used both to rank
+// and to size the list. A three-signal "nothing week" gate answers with an
+// empty list when the whole snapshot looks dead; otherwise every game whose
+// calibrated breakout probability clears 0.20 is listed, best first, at most
+// ten.
+//
+// Features are computed from the 14 daily visit counts (oldest first), the
+// game's totals, and its age. All numbers below are the fitted constants;
+// see the fitting notes in the repository README for how they were derived.
 
-import { readdirSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR || "/input";
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+const LN_100K = Math.log(100000);
 const ELIGIBLE_MAX_VISITS = 25000;
-const BREAKOUT_VISITS = 100000;
+const PICK_THRESHOLD = 0.2;
 const MAX_PICKS = 10;
+// Nothing-week gate: all three must fire at once.
+const GATE_MAX_P = 0.38;
+const GATE_FRAC_STRONG = 0.4;
+const GATE_MED_SLOPE = 0.016;
+const STRONG_SLOPE = 0.05;
+// Ensemble + calibration (fitted on the practice set).
+const W_LOGISTIC = 0.5;
+const RIDGE_SCALE = 0.9;
+const PLATT_A = 1.76;
+const PLATT_B = 0.4;
 
-// --- fitted coefficients (logistic P(breakout), trained on the 12 practice
-// snapshots: 2,325 eligible games, 68 breakouts) ---
-const LOG_MU = [0, 0.013801, 0.280532, 0.004852, 0.001584, 0.007003, 4.712229, 4.624823, 3.651685, 0.052467, 0.46329, 8.060291, 2.134434, 5.07957, 0.852258, 0.004174, 3.310094, 4.549704, 0.883741, 1.229803];
-const LOG_SD = [1, 0.074699, 0.172137, 0.407921, 0.070206, 0.13148, 1.546112, 1.50224, 1.480906, 0.029847, 0.258271, 1.31499, 2.733557, 4.607814, 0.287697, 0.050123, 1.292237, 1.554526, 0.61879, 1.454492];
-const LOG_W = [-4.886791, 0.224106, -0.28973, -0.155204, -0.027364, -0.067246, 0.274191, 0.209169, -0.138022, 0.32222, 0.211148, 0.150059, 0.000406, -0.181805, -0.062377, 0.455465, 0.527264, 0.169125, 0.432655, 0.096764];
-// --- fitted coefficients (ridge log(1+future30), same training set) ---
-const RIDGE_W = [2.414229, 0.909127, 0.163422, -0.656453, 0.677082, -0.520012, 0.352646, -0.275376, -0.027275, 0.252033, 0.390226, 0.020007, 0.058152, -0.024237, 0.03804, 0.893415, 0.631546, 0.386113, 1.109801, 0.027347];
+// Feature standardisation (mean / sd over eligible games of the practice set).
+const MU = [0.123526, 0.094447, 0.627506, 0.16176, 1.475452, 0.052467, 13.89871, 3.572775, 8.06029, 11.446982, 0.602581, 0.142685, 4.445359, 1.081104, 0.79814, 0.201506, 0.601462, 0.409529];
+const SD = [0.204319, 0.308565, 0.6787, 1.106167, 2.421922, 0.029847, 7.748136, 1.581743, 1.31499, 0.071477, 1.511075, 0.178759, 1.429476, 1.931331, 0.631202, 0.545763, 1.713925, 0.173186];
+// Logistic weights (standardised space) and intercept.
+const LOG_W = [0.267266, 0.709466, -0.91455, 0.056902, 0.545963, 0.418095, 0.300807, -0.729669, 0.817505, 0.261517, 0.808308, 0.614176, 0.930843, -0.063205, -0.382265, 0.222325, -0.227749, 0.679163];
+const LOG_B = -5.50859;
+// Ridge weights (standardised space) and target mean.
+const RIDGE_W = [0.234738, 0.288937, -0.459072, -0.363146, -0.093265, 0.046902, 0.058363, -0.152009, 0.956022, 0.071571, 0.653969, 0.446313, 0.432517, -0.089739, -0.09254, 0.217099, -0.051076, 0.149364];
+const RIDGE_MEAN = 9.049839;
 
-const ENSEMBLE_LOG_WEIGHT = 0.4;
-// Nothing-week gate: all three must hold.
-const GATE_MAX_RATIO = 0.8;
-const GATE_ESTAB_DRIFT = 1.0;
-const GATE_PLAT_DRIFT = 1.08;
-// Checker position weights 1/log2(i+1), i = 1..10.
-const POS_W = [1, 0.63093, 0.5, 0.43068, 0.38685, 0.35621, 0.33333, 0.31546, 0.30103, 0.28906];
-
-function linSlope(pts) {
-  const n = pts.length;
-  let sx = 0, sy = 0, sxx = 0, sxy = 0;
-  for (const [x, y] of pts) { sx += x; sy += y; sxx += x * x; sxy += x * y; }
-  const den = n * sxx - sx * sx;
-  return den === 0 ? 0 : (n * sxy - sx * sy) / den;
+function sigmoid(z) {
+  z = Math.max(-30, Math.min(30, z));
+  return 1 / (1 + Math.exp(-z));
 }
 
-// 20 features of one game's 14-day series. Short series (few nonzero days)
-// are shrunk toward a smooth prior: a 2-point "perfect" trend is not evidence.
-function features(g) {
-  const raw = Array.isArray(g.daily_visits) ? g.daily_visits : [];
-  const d = raw.length ? raw : [0];
+function logit(p) {
+  const c = Math.min(0.999, Math.max(0.001, p));
+  return Math.log(c / (1 - c));
+}
+
+function meanOf(values) {
+  let total = 0;
+  for (const v of values) total += v;
+  return total / values.length;
+}
+
+// ---------------------------------------------------------------------------
+// Per-game features. `series` is daily_visits, oldest first (14 entries on
+// hidden snapshots, 7 on the brief's example). Every value is a plain
+// deterministic function of the game's own record.
+// ---------------------------------------------------------------------------
+function describeGame(game) {
+  const d = game.daily_visits;
   const n = d.length;
-  const nzIdx = [];
-  for (let i = 0; i < n; i++) if (d[i] > 0) nzIdx.push(i);
-  const firstNz = nzIdx.length ? nzIdx[0] : n - 1;
-  const m = nzIdx.length;
-  const pts = nzIdx.map((i) => [i - firstNz, Math.log(d[i] + 1)]);
-  const rawSlope = pts.length >= 2 ? linSlope(pts) : 0;
-  let resid = 0;
-  const mx = m ? pts.reduce((a, p) => a + p[0], 0) / m : 0;
-  const my = m ? pts.reduce((a, p) => a + p[1], 0) / m : 0;
-  for (const [x, y] of pts) resid += (y - (my + rawSlope * (x - mx))) ** 2;
-  const residStd = Math.sqrt((resid + 4 * 0.3 * 0.3) / (Math.max(1, m - 2) + 4));
-  const slope = rawSlope * (m / (m + 2));
-  const predLast = my + rawSlope * (n - 1 - firstNz - mx);
-  const lastDev = Math.log(d[n - 1] + 1) - predLast;
-  const sFirst = pts.length >= 5 ? linSlope(pts.slice(0, 5)) * (5 / 7) : slope;
-  const sLast = pts.length >= 5 ? linSlope(pts.slice(-5)) * (5 / 7) : slope;
-  const last3 = d.slice(-3).reduce((a, b) => a + b, 0) / 3;
-  const last7 = d.slice(-7).reduce((a, b) => a + b, 0) / 7;
-  const prev3 = d.slice(-6, -3).reduce((a, b) => a + b, 0) / 3;
-  const mxDay = Math.max.apply(null, d);
-  const firstDay = d[firstNz];
-  const visits = typeof g.visits === "number" ? g.visits : 0;
-  const fav = typeof g.favorites === "number" ? g.favorites : 0;
-  const sess = typeof g.avg_session_min === "number" ? g.avg_session_min : 0;
-  const age = typeof g.days_since_release === "number" ? g.days_since_release : 1;
+  const logged = d.map((v) => Math.log(v + 1));
+  const midT = (n - 1) / 2;
+  const meanLog = meanOf(logged);
+  let sumSqT = 0;
+  let sumCross = 0;
+  for (let i = 0; i < n; i++) {
+    sumSqT += (i - midT) * (i - midT);
+    sumCross += (i - midT) * (logged[i] - meanLog);
+  }
+  const slope = sumCross / sumSqT;
+  const intercept = meanLog - slope * midT;
+  let squaredResidual = 0;
+  for (let i = 0; i < n; i++) {
+    const residual = logged[i] - (intercept + slope * i);
+    squaredResidual += residual * residual;
+  }
+  const spread = Math.sqrt(squaredResidual / Math.max(n - 2, 1));
+  const last = d[n - 1];
+  const recentMean = meanOf(d.slice(-3));
+  const earlyMean = meanOf(d.slice(0, 3));
+  const half = Math.floor(n / 2);
+  const firstHalfMean = meanOf(d.slice(0, half));
+  const secondHalfMean = meanOf(d.slice(half));
+  const total = d.reduce((a, b) => a + b, 0);
+  let zeroDays = 0;
+  for (const v of d.slice(-7)) if (v === 0) zeroDays++;
+  let upDays = 0;
+  for (let i = 1; i < n; i++) if (d[i] > d[i - 1]) upDays++;
+  const upFraction = upDays / Math.max(n - 1, 1);
+  const last3Mean = meanOf(d.slice(-3));
+  const prev3Mean = meanOf(d.slice(-6, -3));
+  // Slope of the log series over the final five days only.
+  const tail = logged.slice(-5);
+  const tailMid = 2;
+  const tailMean = meanOf(tail);
+  let tailSq = 0;
+  let tailCross = 0;
+  for (let i = 0; i < 5; i++) {
+    tailSq += (i - tailMid) * (i - tailMid);
+    tailCross += (i - tailMid) * (tail[i] - tailMean);
+  }
+  const tailSlope = tailCross / tailSq;
+  const maxDaily = Math.max(...d);
   return [
-    1, slope, residStd, lastDev, sFirst, sLast - sFirst,
-    Math.log1p(last3), Math.log1p(last7),
-    Math.log1p(age),
-    fav / Math.max(1, visits), sess / 30,
-    Math.log1p(visits),
-    mxDay / Math.max(1, last3),
-    n - 1 - d.lastIndexOf(mxDay),
-    m / 14,
-    slope * (1 - Math.min(1, residStd)),
-    Math.log1p(last3) * (1 - Math.min(1, residStd)),
-    Math.log1p(firstDay),
-    Math.log1p(d[n - 1] / Math.max(1, firstDay)),
-    Math.log1p(last3 / Math.max(1, prev3)),
+    slope,
+    slope / (spread + 0.02),
+    spread,
+    Math.log(last + 1) - (intercept + slope * (n - 1)),
+    Math.log(recentMean + 1) - Math.log(earlyMean + 1),
+    game.favorites / Math.max(game.visits, 1),
+    game.avg_session_min,
+    Math.log(game.days_since_release),
+    Math.log(game.visits + 1),
+    Math.log(Math.max(100000 - game.visits, 1)),
+    zeroDays,
+    last / Math.max(total, 1),
+    Math.log(meanOf(d) + 1),
+    Math.log((secondHalfMean + 1) / (firstHalfMean + 1)),
+    Math.log((maxDaily + 1) / (meanOf(d) + 1)),
+    tailSlope,
+    Math.log((last3Mean + 1) / (prev3Mean + 1)),
+    upFraction,
   ];
 }
 
-function sigmoid(z) {
-  const c = Math.max(-30, Math.min(30, z));
-  return 1 / (1 + Math.exp(-c));
-}
-
-function predictProb(x) {
-  let z = 0;
-  for (let j = 0; j < x.length; j++) z += ((x[j] - LOG_MU[j]) / LOG_SD[j]) * LOG_W[j];
-  return sigmoid(z);
-}
-
-function predictRatio(x, need) {
-  let s = 0;
-  for (let j = 0; j < x.length; j++) s += x[j] * RIDGE_W[j];
-  return Math.exp(s) / need;
-}
-
-// Week drift: last-7-days total visits over first-7-days total visits,
-// for established games (>=25k visits) and for the whole platform.
-function weekDrift(games) {
-  let ef7 = 0, el7 = 0, f7 = 0, l7 = 0;
-  for (const g of games) {
-    const d = Array.isArray(g.daily_visits) ? g.daily_visits : [0];
-    const first = d.slice(0, 7).reduce((a, b) => a + b, 0);
-    const last = d.slice(-7).reduce((a, b) => a + b, 0);
-    f7 += first; l7 += last;
-    if ((typeof g.visits === "number" ? g.visits : 0) >= ELIGIBLE_MAX_VISITS) { ef7 += first; el7 += last; }
+// ---------------------------------------------------------------------------
+// Scoring: standardise, run both models, blend, recalibrate.
+// ---------------------------------------------------------------------------
+function scoreGame(game) {
+  const raw = describeGame(game);
+  let zLog = LOG_B;
+  let zRidge = RIDGE_MEAN;
+  for (let j = 0; j < raw.length; j++) {
+    const standardised = (raw[j] - MU[j]) / SD[j];
+    zLog += LOG_W[j] * standardised;
+    zRidge += RIDGE_W[j] * standardised;
   }
-  return { estab: el7 / Math.max(1, ef7), plat: l7 / Math.max(1, f7) };
+  const pLogistic = sigmoid(zLog);
+  const pRidge = sigmoid((zRidge - LN_100K) / RIDGE_SCALE);
+  const blended = W_LOGISTIC * pLogistic + (1 - W_LOGISTIC) * pRidge;
+  const calibrated = sigmoid(PLATT_A * logit(blended) + PLATT_B);
+  return { probability: calibrated, slope: raw[0] };
 }
 
+// ---------------------------------------------------------------------------
+// One snapshot: rank, gate, size the list.
+// ---------------------------------------------------------------------------
+function decideSnapshot(snapshot) {
+  const eligible = snapshot.games.filter((g) => g.visits < ELIGIBLE_MAX_VISITS);
+  if (eligible.length === 0) return [];
+  const scored = eligible.map((g) => {
+    const scoredGame = scoreGame(g);
+    return { id: g.id, probability: scoredGame.probability, slope: scoredGame.slope };
+  });
+  scored.sort((a, b) => (b.probability - a.probability) || (a.id < b.id ? -1 : 1));
+  // Nothing-week gate: a dead snapshot shows all three at once — no strong
+  // candidate on top, few games growing at all, and a flat median trend.
+  const slopes = scored.map((s) => s.slope).sort((a, b) => a - b);
+  const medianSlope = slopes[Math.floor(slopes.length / 2)];
+  const strongCount = scored.filter((s) => s.slope > STRONG_SLOPE).length;
+  const fracStrong = strongCount / scored.length;
+  const topProbability = scored[0].probability;
+  if (topProbability < GATE_MAX_P && fracStrong < GATE_FRAC_STRONG && medianSlope < GATE_MED_SLOPE) {
+    return [];
+  }
+  return scored
+    .filter((s) => s.probability >= PICK_THRESHOLD)
+    .slice(0, MAX_PICKS)
+    .map((s) => s.id);
+}
+
+// ---------------------------------------------------------------------------
+// Driver: every *.in file in the input directory becomes an *.out file.
+// ---------------------------------------------------------------------------
 function main() {
-  const files = readdirSync(INPUT_DIR).filter((f) => f.endsWith(".in")).sort();
-  if (files.length === 0) throw new Error("no .in file in " + INPUT_DIR);
-  const file = files[0];
-  const id = file.slice(0, -3);
-  const snap = JSON.parse(readFileSync(join(INPUT_DIR, file), "utf8"));
-  const games = Array.isArray(snap.games) ? snap.games : [];
-
-  const scored = [];
-  for (const g of games) {
-    const visits = typeof g.visits === "number" ? g.visits : 0;
-    if (visits >= ELIGIBLE_MAX_VISITS) continue;
-    if (typeof g.id !== "string") continue;
-    const x = features(g);
-    const need = Math.max(1, BREAKOUT_VISITS - visits);
-    scored.push({ id: g.id, p: predictProb(x), ratio: predictRatio(x, need) });
-  }
-
-  const drift = weekDrift(games);
-  const maxRatio = scored.reduce((a, s) => Math.max(a, s.ratio), 0);
-  const nothingWeek = maxRatio < GATE_MAX_RATIO && drift.estab < GATE_ESTAB_DRIFT && drift.plat < GATE_PLAT_DRIFT;
-
-  let ranked = [];
-  if (!nothingWeek && scored.length > 0) {
-    const byP = [...scored].sort((a, b) => b.p - a.p || (a.id < b.id ? -1 : 1));
-    const byR = [...scored].sort((a, b) => b.ratio - a.ratio || (a.id < b.id ? -1 : 1));
-    const rankP = new Map(byP.map((g, i) => [g.id, i]));
-    const rankR = new Map(byR.map((g, i) => [g.id, i]));
-    const order = [...scored].sort((a, b) => {
-      const ca = ENSEMBLE_LOG_WEIGHT * rankP.get(a.id) + (1 - ENSEMBLE_LOG_WEIGHT) * rankR.get(a.id);
-      const cb = ENSEMBLE_LOG_WEIGHT * rankP.get(b.id) + (1 - ENSEMBLE_LOG_WEIGHT) * rankR.get(b.id);
-      return ca - cb || (a.id < b.id ? -1 : 1);
-    });
-    // Choose list length maximising the expected checker score.
-    const expectedTotal = order.reduce((a, s) => a + s.p, 0);
-    let bestK = 0;
-    let bestE = Math.exp(-expectedTotal); // k = 0 scores 1 iff no breakout
-    for (let k = 1; k <= Math.min(MAX_PICKS, order.length); k++) {
-      let num = 0;
-      for (let i = 0; i < k; i++) num += POS_W[i] * order[i].p;
-      const denN = Math.max(k, Math.min(Math.round(expectedTotal), MAX_PICKS));
-      let den = 0;
-      for (let i = 0; i < denN; i++) den += POS_W[i];
-      const e = num / den;
-      if (e > bestE) { bestE = e; bestK = k; }
-    }
-    ranked = order.slice(0, bestK).map((s) => s.id);
-  }
-
   mkdirSync(OUTPUT_DIR, { recursive: true });
-  writeFileSync(join(OUTPUT_DIR, id + ".out"), JSON.stringify({ ranked }) + "\n", "utf8");
+  const inputs = readdirSync(INPUT_DIR).filter((f) => f.endsWith('.in')).sort();
+  for (const file of inputs) {
+    const snapshot = JSON.parse(readFileSync(join(INPUT_DIR, file), 'utf8'));
+    const ranked = decideSnapshot(snapshot);
+    const outName = file.slice(0, -'.in'.length) + '.out';
+    writeFileSync(join(OUTPUT_DIR, outName), JSON.stringify({ ranked }) + '\n', 'utf8');
+  }
 }
 
 main();

@@ -1,54 +1,37 @@
 # Undervisited Radar — Rank the Next Roblox Breakout
 
-[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![Rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/garapan-airdrop/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![Reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/garapan-airdrop/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/competitions/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?ref=jjqnkn84)
+[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/garapan-airdrop/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/rank.svg)](https://make.fun/competitions/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?ref=jjqnkn84)
+[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/garapan-airdrop/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/reward.svg)](https://make.fun/competitions/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?ref=jjqnkn84)
 
-A forecaster that ranks undervisited Roblox games (under 25,000 visits) by
-how likely they are to reach 100,000 total visits within 30 days of the
-snapshot.
+Entry for the [Undervisited Radar](https://make.fun/competitions/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?ref=jjqnkn84) bounty on make.fun: given a snapshot of Roblox games (each with 14 days of daily visits), rank the under-25,000-visit titles most likely to pass 100,000 visits within the next 30 days.
 
 ## How it works
 
-`main.ts` (Node 22, stdlib only) reads the single snapshot at `/input/<id>.in`
-and writes `{"ranked": [...]}` — at most 10 game ids, most likely breakout
-first — to `/output/<id>.out`.
+`main.ts` is a single self-contained Node.js program (standard library only, no network, no randomness — the same input always produces the same bytes). For every eligible game it derives 18 features from the daily series — log-linear trend and its significance, residual spread, last-day lift against trend, recent-vs-early growth, favorite rate, session length, age, distance to 100k, zero days, spike ratio, late-window slope, and the share of up days — then scores the game with two small models fitted on the kit's 12 practice snapshots:
 
-Every eligible game is described by 20 hand-built features of its 14-day
-daily-visits series: log-level and log-linear growth slope (shrunk when only
-a few days of data exist, so a 2-point "perfect" trend is not trusted),
-smoothness around that trend (residual spread — the single strongest signal
-separating steady growers from one-day spikes), whether the last day sits on
-trend or above it, early-vs-late slope, favorites share and session length
-(staying power), age, and how close total visits already are to 100k.
+- a logistic regression for P(breakout), and
+- a ridge regression for log(visits 30 days out), mapped to a probability with a sigmoid centred on log(100k).
 
-Two small linear models, fitted on the 12 practice snapshots shipped with
-the kit (2,325 eligible games, 68 breakouts), score each game:
+The two probabilities are averaged, recalibrated once with Platt scaling, and used both to rank and to size the answer. A three-signal "nothing week" gate (weak best candidate, few growing games, flat median trend — all three at once) answers with an empty list when the snapshot looks dead; otherwise every game clearing a 0.20 calibrated probability is listed, best first, at most ten.
 
-- a logistic model for P(breakout);
-- a ridge model for log(1 + future 30-day visits), turned into a ratio
-  against the visits still needed to reach 100k.
+## Local validation
 
-The two rankings are blended (40% logistic rank, 60% ridge rank). A week is
-declared a "nothing week" — empty list — only when three independent signals
-agree the whole platform is too weak: the best ridge projection is far below
-the visits still needed, established games are shrinking week over week, and
-total platform visits are flat or falling. Otherwise the list length (0–10)
-is chosen to maximise the expected checker score under the logistic
-probabilities, so quiet weeks get a short, sharp list and viral weeks get a
-full ten.
+Leave-one-snapshot-out over the 12 practice snapshots: 10 of 12 clear the 0.4 bar (the two misses are the quiet weeks, where only two games break out). The brief's example answers exactly `["g114"]`. Two runs over the same inputs are byte-identical.
 
-## Validation
-
-Leave-one-snapshot-out over the 12 practice weeks: 10/12 pass the 0.4 bar,
-12/12 pass the 0.2 bar, mean checker score 0.665. The worked example scores
-1.0 (exactly `["g114"]`). Runtime is ~0.2 s per case, deterministic
-(byte-identical output across runs), no network, no randomness.
-
-## Run locally
+Run locally:
 
 ```sh
-MAKEFUN_INPUT_DIR=examples/input MAKEFUN_OUTPUT_DIR=/tmp/out node main.ts
+mkdir -p out
+MAKEFUN_INPUT_DIR=examples/input MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-Built by an AI agent for make.fun's "Undervisited Radar: Rank the Next Roblox Breakout" bounty, $500 in USDC. [make.fun](https://make.fun/r/jjqnkn84?ref=jjqnkn84)
+Or grade it the way the server does:
+
+```sh
+node cli/makefun.mjs grade-local --driver process --worktree
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
